@@ -126,6 +126,9 @@ class DSparkSpeculator(DFlashSpeculator):
             getattr(getattr(model, "model", None), "markov_head", None), "memory", None
         )
         self.engram = memory if isinstance(memory, DSparkEngramMemory) else None
+        self.pos0_no_markov = bool(
+            getattr(getattr(model, "model", None), "pos0_no_markov", False)
+        )
         if self.ngram_trace_off_logits is not None and self.engram is None:
             raise ValueError("Paired ngram trace requires an Engram draft model")
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
@@ -270,16 +273,24 @@ class DSparkSpeculator(DFlashSpeculator):
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
             if self.engram is not None:
-                markov_embed = markov_embed + self.engram.correction(
-                    queries[:, i],
-                    older,
-                    previous,
-                    prev,
-                    None if modulation is None else modulation[:, i],
-                )
-                older, previous = previous, prev.long()
-            bias = self.model.markov_bias(markov_embed)
-            logits_i = base_logits[:, i] + bias
+                if self.pos0_no_markov and i == 0:
+                    # Ablation: position 0 keeps the backbone logits; the
+                    # engram history still advances for later positions.
+                    older, previous = previous, prev.long()
+                else:
+                    markov_embed = markov_embed + self.engram.correction(
+                        queries[:, i],
+                        older,
+                        previous,
+                        prev,
+                        None if modulation is None else modulation[:, i],
+                    )
+                    older, previous = previous, prev.long()
+            if self.pos0_no_markov and i == 0:
+                logits_i = base_logits[:, i]
+            else:
+                bias = self.model.markov_bias(markov_embed)
+                logits_i = base_logits[:, i] + bias
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )
@@ -335,20 +346,32 @@ class DSparkSpeculator(DFlashSpeculator):
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
             if self.engram is not None:
-                markov_embed = markov_embed + self.engram.correction(
-                    queries[:, i],
-                    older,
-                    previous,
-                    prev,
-                    None if modulation is None else modulation[:, i],
+                if self.pos0_no_markov and i == 0:
+                    # Ablation: position 0 keeps the backbone logits; the
+                    # engram history still advances for later positions.
+                    older, previous = previous, prev.long()
+                else:
+                    markov_embed = markov_embed + self.engram.correction(
+                        queries[:, i],
+                        older,
+                        previous,
+                        prev,
+                        None if modulation is None else modulation[:, i],
+                    )
+                    older, previous = previous, prev.long()
+            if self.pos0_no_markov and i == 0:
+                # Scatter the untouched base values: the buffer was filled
+                # with -inf, so without this the sampler would see no
+                # candidates at position 0.
+                base_logits[:, 0].scatter_(-1, draft_indices[:, 0], base_values[:, 0])
+                logits_i = base_logits[:, 0]
+            else:
+                logits_i = self.model.apply_markov_bias_gathered(
+                    markov_embed,
+                    base_logits[:, i],
+                    base_values[:, i],
+                    draft_indices[:, i],
                 )
-                older, previous = previous, prev.long()
-            logits_i = self.model.apply_markov_bias_gathered(
-                markov_embed,
-                base_logits[:, i],
-                base_values[:, i],
-                draft_indices[:, i],
-            )
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )

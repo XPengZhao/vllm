@@ -210,12 +210,16 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             "markov_head_type",
             "enable_confidence_head",
             "confidence_head_with_markov",
+            "pos0_no_markov",
         ):
             if key in dspark_config:
                 setattr(config, key, dspark_config[key])
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
         )
+        self.pos0_no_markov = getattr(config, "pos0_no_markov", False)
+        if not isinstance(self.pos0_no_markov, bool):
+            raise ValueError("pos0_no_markov must be a boolean")
         self.markov_head = DSparkMarkovHead(
             config.vocab_size,
             draft_vocab_size,
