@@ -1,11 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SpecForge's causal bigram/trigram memory for sequential DSpark sampling."""
+"""SpecForge's causal n-gram pattern memory for sequential DSpark sampling."""
 
 from itertools import accumulate
 
 import torch
 from torch import nn
+
+# Key pattern per hash head, mirroring SpecForge's markov_engram._PATTERN_OFFSETS:
+# offsets count back from the candidate token (0 = candidate, 1/2 = history);
+# position k is hashed with multipliers[k] and a head's key is the XOR of its
+# pattern's position products.
+_PATTERN_OFFSETS = {
+    "t-2": (2,),
+    "t-1": (1,),
+    "t-2|t": (2, 0),
+    "t-2|t-1": (2, 1),
+    "t-1|t": (1, 0),
+    "t-2|t-1|t": (2, 1, 0),
+}
 
 
 class DSparkEngramMemory(nn.Module):
@@ -16,14 +29,25 @@ class DSparkEngramMemory(nn.Module):
         self.vector_gate = options.get("vector_gate", False)
         if type(self.vector_gate) is not bool:
             raise ValueError("Engram vector_gate must be a boolean")
-        self.heads = options.get("heads_per_order", 2)
+        heads = options.get("heads_per_order", 2)
+        patterns = options.get("head_patterns")
+        if patterns is None:
+            # Legacy layout: heads_per_order bigram heads, then trigram heads.
+            if type(heads) is not int or heads <= 0:
+                raise ValueError("Invalid Markov Engram table or hash configuration")
+            patterns = ["t-1|t"] * heads + ["t-2|t-1|t"] * heads
+        if (
+            not isinstance(patterns, (list, tuple))
+            or not patterns
+            or any(p not in _PATTERN_OFFSETS for p in patterns)
+        ):
+            raise ValueError("Invalid Markov Engram head patterns")
+        self.patterns = tuple(_PATTERN_OFFSETS[p] for p in patterns)
         self.counts = tuple(options["bucket_counts"])
         self.multipliers = tuple(options["hash_multipliers"])
         dim = options["head_dim"]
         if (
-            type(self.heads) is not int
-            or self.heads <= 0
-            or len(self.counts) != 2 * self.heads
+            len(self.counts) != len(self.patterns)
             or any(type(n) is not int or n < 2 for n in self.counts)
             or len(set(self.counts)) != len(self.counts)
             or type(dim) is not int
@@ -78,17 +102,25 @@ class DSparkEngramMemory(nn.Module):
                 raise ValueError(f"Incompatible Engram weight: {prefix}{name}")
 
     def correction(self, query, older, previous, current, modulation=None):
-        m0, m1, m2 = self.multipliers
-        bigram = current.long() * m0 ^ (previous * m1)
-        trigram = bigram ^ (older * m2)
-        hashes = torch.stack((bigram, trigram), dim=-1).repeat_interleave(
-            self.heads, dim=-1
+        histories = (current.long(), previous, older)  # t, t-1, t-2
+        products = tuple(
+            histories[offset] * self.multipliers[offset] for offset in range(3)
         )
-        ids = hashes.remainder(self.moduli) + self.offsets
-        valid2 = previous >= 0
-        valid = torch.stack((valid2, valid2 & (older >= 0)), dim=-1)
-        memory = self.table(ids).unflatten(1, (2, self.heads))
-        memory = (memory * valid[:, :, None, None]).flatten(1)
+        hashes, valids = [], []
+        for offsets in self.patterns:
+            # Candidate validity mirrors SpecForge's bucket_ids: required for
+            # every head, then combined with the pattern's history positions.
+            mixed, valid = 0, histories[0] >= 0
+            for offset in offsets:
+                mixed = mixed ^ products[offset]
+                if offset:
+                    valid = valid & (histories[offset] >= 0)
+            hashes.append(mixed)
+            valids.append(valid)
+        ids = torch.stack(hashes, dim=-1).remainder(self.moduli) + self.offsets
+        memory = self.table(ids)
+        memory = memory * torch.stack(valids, dim=-1).unsqueeze(-1)
+        memory = memory.flatten(1)
         key = self.key_norm(self.key(memory))
         gate = (
             (query.float() * key.float()).sum(-1, keepdim=True) * self.scale
