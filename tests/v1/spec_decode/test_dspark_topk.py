@@ -280,3 +280,64 @@ def test_dspark_nested_markov_config_overrides_top_level(confidence_with_markov)
     assert markov.call_args.args == (32, 32, 4)
     assert conf.call_args.args == (20 if confidence_with_markov else 16,)
     assert conf.call_args.kwargs["with_markov"] == confidence_with_markov
+
+
+def _rnn_markov_head(rank: int = 3, hidden: int = 4, seed: int = 0):
+    torch.manual_seed(seed)
+    head = DSparkMarkovHead.__new__(DSparkMarkovHead)
+    nn.Module.__init__(head)
+    head.is_rnn = True
+    head.markov_w1 = nn.Embedding(11, rank)
+    head.markov_w2 = nn.Linear(rank, 9, bias=False)
+    head.markov_w2._retain_weight_for_gather = False
+    head.markov_w2.is_w4a16_nvfp4 = False
+    head.joint_proj = nn.Linear(2 * rank + hidden, 3 * rank)
+    return head
+
+
+def test_rnn_step_matches_gru_reference():
+    head = _rnn_markov_head()
+    state = torch.randn(2, 3)
+    embed = torch.randn(2, 3)
+    hidden = torch.randn(2, 4)
+
+    new_state, feature = head.rnn_step(state, embed, hidden)
+
+    z = torch.cat([state, embed, hidden], dim=-1)
+    gate_raw, candidate_raw, output_raw = head.joint_proj(z).chunk(3, dim=-1)
+    gate = torch.sigmoid(gate_raw)
+    expected_state = gate * state + (1.0 - gate) * torch.tanh(candidate_raw)
+    expected_feature = torch.tanh(output_raw)
+    torch.testing.assert_close(new_state, expected_state)
+    torch.testing.assert_close(feature, expected_feature)
+    # The feature feeds the same w2 bias path as the vanilla embedding.
+    assert head.markov_w2(feature).shape == (2, 9)
+
+
+def test_rnn_state_carries_across_block_positions():
+    """Serving must reproduce training's per-block recurrence: state starts
+    at zero and evolves through every draft position."""
+    head = _rnn_markov_head(rank=3, hidden=4, seed=1)
+    bsz, n_steps = 2, 5
+    hidden = torch.randn(bsz, n_steps, 4)
+    prevs = torch.randint(0, 11, (n_steps, bsz))
+
+    state = torch.zeros(bsz, 3)
+    features = []
+    for i in range(n_steps):
+        embed = head.markov_w1(prevs[i])
+        state, feature = head.rnn_step(state, embed, hidden[:, i])
+        features.append(feature)
+    # The carried state must differ from a fresh zero state at the last step.
+    _, fresh_feature = head.rnn_step(
+        torch.zeros(bsz, 3), head.markov_w1(prevs[-1]), hidden[:, -1]
+    )
+    assert not torch.allclose(features[-1], fresh_feature)
+    # And the carried recurrence must match an explicitly recomputed one.
+    state_ref = torch.zeros(bsz, 3)
+    for i in range(n_steps):
+        z = torch.cat([state_ref, head.markov_w1(prevs[i]), hidden[:, i]], dim=-1)
+        gate_raw, candidate_raw, output_raw = head.joint_proj(z).chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        state_ref = gate * state_ref + (1.0 - gate) * torch.tanh(candidate_raw)
+    torch.testing.assert_close(state, state_ref)

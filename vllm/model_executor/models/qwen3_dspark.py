@@ -66,6 +66,8 @@ class DSparkMarkovHead(nn.Module):
         prefix: str,
         quant_config: QuantizationConfig | None = None,
         retain_weight_for_gather: bool = False,
+        is_rnn: bool = False,
+        hidden_size: int = 0,
     ) -> None:
         super().__init__()
         self.markov_w1 = nn.Embedding(vocab_size, markov_rank)
@@ -79,6 +81,38 @@ class DSparkMarkovHead(nn.Module):
         )
         self.markov_w2._retain_weight_for_gather = retain_weight_for_gather
         self.markov_w2.is_w4a16_nvfp4 = False
+        self.is_rnn = bool(is_rnn)
+        if self.is_rnn:
+            # GRU-style transition shared by the RNN Markov head
+            # (specforge.modeling.draft.dspark.RNNMarkovHead): the state
+            # evolves across the block's draft positions. return_bias=False
+            # makes forward() return a plain tensor with the bias already
+            # added — exactly training's nn.Linear semantics.
+            self.joint_proj = ReplicatedLinear(
+                2 * markov_rank + hidden_size,
+                3 * markov_rank,
+                bias=True,
+                return_bias=False,
+                prefix=maybe_prefix(prefix, "joint_proj"),
+            )
+
+    def rnn_step(
+        self,
+        state: torch.Tensor,
+        prev_embed: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One GRU-style step: ([B, r], [B, r], [B, h]) -> ([B, r], [B, r]).
+
+        Returns the evolved state and the r-dim feature whose ``bias()`` is
+        the position's transition bias (the RNN analogue of ``embed``).
+        """
+        z = torch.cat([state, prev_embed, hidden], dim=-1)
+        gate_raw, candidate_raw, output_raw = self.joint_proj(z).chunk(3, dim=-1)
+        gate = torch.sigmoid(gate_raw)
+        candidate = torch.tanh(candidate_raw)
+        new_state = gate * state + (1.0 - gate) * candidate
+        return new_state, torch.tanh(output_raw)
 
     def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         """r-dim Markov embedding of ``token_ids`` ([B] -> [B, r])."""
@@ -216,6 +250,7 @@ class Qwen3DSparkModel(DFlashQwen3Model):
         draft_vocab_size = (
             getattr(config, "draft_vocab_size", None) or config.vocab_size
         )
+        is_rnn = str(getattr(config, "markov_head_type", "vanilla")).lower() == "rnn"
         self.markov_head = DSparkMarkovHead(
             config.vocab_size,
             draft_vocab_size,
@@ -225,7 +260,15 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             retain_weight_for_gather=(
                 getattr(config, "dspark_draft_topk", None) is not None
             ),
+            is_rnn=is_rnn,
+            hidden_size=config.hidden_size,
         )
+        if is_rnn:
+            # The RNN unrolls for exactly the trained block size; a serving
+            # step-count mismatch would silently change the recurrence.
+            spec = vllm_config.speculative_config
+            if spec is not None and spec.num_speculative_tokens != config.block_size:
+                raise ValueError("RNN Markov head requires the trained block size")
         self.confidence_head: DSparkConfidenceHead | None = None
         if getattr(config, "enable_confidence_head", False):
             with_markov = getattr(config, "confidence_head_with_markov", False)
@@ -293,6 +336,16 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)
+
+    def markov_rnn_step(
+        self,
+        state: torch.Tensor,
+        token_ids: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One RNN Markov step -> (new state, r-dim bias feature)."""
+        embed = self.model.markov_head.embed(token_ids)
+        return self.model.markov_head.rnn_step(state, embed, hidden)
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)

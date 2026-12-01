@@ -78,6 +78,10 @@ class DSparkSpeculator(DFlashSpeculator):
         self._draft_topk: int | None = getattr(
             self.draft_model_config.hf_config, "dspark_draft_topk", None
         )
+        # RNN Markov head only; allocated in load_draft_model (needs the
+        # loaded head's rank).
+        self.is_rnn = False
+        self.rnn_state = torch.empty(0, device=device)
 
         self.use_confidence_head: bool = False
 
@@ -87,6 +91,14 @@ class DSparkSpeculator(DFlashSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = load_dspark_model(target_model, self.vllm_config)
+        self.is_rnn = bool(getattr(model.model.markov_head, "is_rnn", False))
+        if self.is_rnn:
+            self.rnn_state = torch.zeros(
+                self.max_num_reqs,
+                model.model.markov_head.markov_w1.embedding_dim,
+                dtype=self.dtype,
+                device=self.device,
+            )
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
@@ -154,6 +166,9 @@ class DSparkSpeculator(DFlashSpeculator):
         )
 
     def _sample_sequential(self, num_reqs: int, head_hidden: torch.Tensor) -> None:
+        if self.is_rnn:
+            # The RNN state resets at every block start (matching training).
+            self.rnn_state[:num_reqs].zero_()
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
@@ -163,6 +178,7 @@ class DSparkSpeculator(DFlashSpeculator):
         num_sample = num_reqs * n_spec
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_hidden_3d = sample_hidden.view(num_reqs, n_spec, -1)
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
@@ -181,7 +197,14 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed = self.model.markov_embed(prev)
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
-            bias = self.model.markov_bias(markov_embed)
+            if self.is_rnn:
+                new_state, feature = self.model.markov_rnn_step(
+                    self.rnn_state[:num_reqs], prev, sample_hidden_3d[:, i]
+                )
+                self.rnn_state[:num_reqs] = new_state
+            else:
+                feature = markov_embed
+            bias = self.model.markov_bias(feature)
             logits_i = base_logits[:, i] + bias
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
@@ -210,6 +233,7 @@ class DSparkSpeculator(DFlashSpeculator):
         n_spec = self.num_speculative_steps
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+        sample_hidden_3d = sample_hidden.view(num_reqs, n_spec, -1)
         base_logits = self.model.compute_draft_logits(sample_hidden)
         base_logits = base_logits.view(num_reqs, n_spec, -1)
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
@@ -226,8 +250,15 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed = self.model.markov_embed(prev)
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
+            if self.is_rnn:
+                new_state, feature = self.model.markov_rnn_step(
+                    self.rnn_state[:num_reqs], prev, sample_hidden_3d[:, i]
+                )
+                self.rnn_state[:num_reqs] = new_state
+            else:
+                feature = markov_embed
             logits_i = self.model.apply_markov_bias_gathered(
-                markov_embed,
+                feature,
                 base_logits[:, i],
                 base_values[:, i],
                 draft_indices[:, i],
