@@ -31,6 +31,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.model_executor.models.qwen3_dspark_cstm import DSparkCSTMMemory, cstm_history
 from vllm.model_executor.models.qwen3_dspark_engram import (
     DSparkEngramMemory,
     engram_history,
@@ -126,6 +127,11 @@ class DSparkSpeculator(DFlashSpeculator):
             getattr(getattr(model, "model", None), "markov_head", None), "memory", None
         )
         self.engram = memory if isinstance(memory, DSparkEngramMemory) else None
+        self.cstm = memory if isinstance(memory, DSparkCSTMMemory) else None
+        if self.cstm is not None and model.draft_id_to_target_id is not None:
+            # Candidate ids live in the target vocabulary; scattering them onto
+            # a reduced draft-vocabulary logit buffer is not supported yet.
+            raise ValueError("CSTM does not support reduced-vocabulary drafts")
         self.pos0_no_markov = bool(
             getattr(getattr(model, "model", None), "pos0_no_markov", False)
         )
@@ -251,6 +257,13 @@ class DSparkSpeculator(DFlashSpeculator):
             older, previous = engram_history(
                 self.all_token_ids, idx_map[:, 0], sample_pos[:, 0] - 1
             )
+        if self.cstm is not None:
+            # The context query is precomputed for every draft position so the
+            # sequential critical path only performs lookup -> dot -> scatter.
+            q_3d = self.cstm.project_query(sample_hidden).reshape(num_reqs, n_spec, -1)
+            older, previous = cstm_history(
+                self.all_token_ids, idx_map[:, 0], sample_pos[:, 0] - 1
+            )
 
         for i in range(n_spec):
             # Sequential stage: Markov bias from the previously sampled token.
@@ -287,10 +300,18 @@ class DSparkSpeculator(DFlashSpeculator):
                     )
                     older, previous = previous, prev.long()
             if self.pos0_no_markov and i == 0:
+                # Ablation: position 0 keeps the backbone logits; the CSTM
+                # history chain still advances for later positions.
                 logits_i = base_logits[:, i]
+                if self.cstm is not None:
+                    older, previous = previous, prev.long()
             else:
                 bias = self.model.markov_bias(markov_embed)
                 logits_i = base_logits[:, i] + bias
+                if self.cstm is not None:
+                    entries = self.cstm.lookup_entry(older, previous, prev)
+                    logits_i = self.cstm.correct(entries, q_3d[:, i], logits_i)
+                    older, previous = previous, prev.long()
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )
@@ -340,6 +361,13 @@ class DSparkSpeculator(DFlashSpeculator):
             older, previous = engram_history(
                 self.all_token_ids, idx_map[:, 0], sample_pos[:, 0] - 1
             )
+        if self.cstm is not None:
+            # The context query is precomputed for every draft position so the
+            # sequential critical path only performs lookup -> dot -> scatter.
+            q_3d = self.cstm.project_query(sample_hidden).reshape(num_reqs, n_spec, -1)
+            older, previous = cstm_history(
+                self.all_token_ids, idx_map[:, 0], sample_pos[:, 0] - 1
+            )
 
         for i in range(n_spec):
             markov_embed = self.model.markov_embed(prev)
@@ -365,6 +393,8 @@ class DSparkSpeculator(DFlashSpeculator):
                 # candidates at position 0.
                 base_logits[:, 0].scatter_(-1, draft_indices[:, 0], base_values[:, 0])
                 logits_i = base_logits[:, 0]
+                if self.cstm is not None:
+                    older, previous = previous, prev.long()
             else:
                 logits_i = self.model.apply_markov_bias_gathered(
                     markov_embed,
@@ -372,6 +402,13 @@ class DSparkSpeculator(DFlashSpeculator):
                     base_values[:, i],
                     draft_indices[:, i],
                 )
+                if self.cstm is not None:
+                    # Candidate corrections outside the top-k set are silently
+                    # ignored (-inf + finite stays -inf), consistent with the
+                    # top-k restriction on the proposal set.
+                    entries = self.cstm.lookup_entry(older, previous, prev)
+                    logits_i = self.cstm.correct(entries, q_3d[:, i], logits_i)
+                    older, previous = previous, prev.long()
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )

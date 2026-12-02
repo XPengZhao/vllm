@@ -242,6 +242,10 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             self.markov_head.memory = DSparkEngramMemory(
                 config, dspark_config["engram"]
             )
+        if str(getattr(config, "markov_head_type", "")).lower() == "cstm":
+            from .qwen3_dspark_cstm import DSparkCSTMMemory
+
+            self.markov_head.memory = DSparkCSTMMemory(config, dspark_config["cstm"])
         self.confidence_head: DSparkConfidenceHead | None = None
         if getattr(config, "enable_confidence_head", False):
             with_markov = getattr(config, "confidence_head_with_markov", False)
@@ -383,7 +387,9 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
             )
 
         memory = getattr(self.model.markov_head, "memory", None)
-        if memory is not None:
+        if memory is not None and hasattr(memory, "pack_weights"):
+            # Only the Engram memory fuses its per-head tables into one
+            # embedding; other memories (CSTM) load their weights by name.
             memory.pack_weights(model_weights, "model.markov_head.memory.")
 
         orig_to_new_substr = {"mask_embedding": None}
