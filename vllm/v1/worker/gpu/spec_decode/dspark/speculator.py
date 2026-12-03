@@ -129,6 +129,37 @@ class DSparkSpeculator(DFlashSpeculator):
         self.pos0_no_markov = bool(
             getattr(getattr(model, "model", None), "pos0_no_markov", False)
         )
+        if self.engram is not None and self.engram.is_candidate:
+            if self._draft_topk is not None or model.draft_id_to_target_id is not None:
+                raise ValueError(
+                    "Candidate Engram requires full vocabulary without draft_topk"
+                )
+            if self.vllm_config.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError(
+                    "Candidate Engram currently requires pipeline_parallel_size=1"
+                )
+            language_model = (
+                target_model.get_language_model()
+                if hasattr(target_model, "get_language_model")
+                else target_model
+            )
+            self.candidate_embedding = getattr(
+                language_model.model, "embed_tokens", None
+            )
+            if self.candidate_embedding is None:
+                raise ValueError("Candidate Engram requires the target input embedding")
+            if (
+                model.config.draft_vocab_size
+                != self.vllm_config.model_config.get_vocab_size()
+            ):
+                raise ValueError("Candidate Engram requires the full target vocabulary")
+            if (
+                model.config.hidden_size
+                != self.vllm_config.model_config.get_hidden_size()
+            ):
+                raise ValueError(
+                    "Candidate Engram requires matching target embedding width"
+                )
         if self.ngram_trace_off_logits is not None and self.engram is None:
             raise ValueError("Paired ngram trace requires an Engram draft model")
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
@@ -242,12 +273,13 @@ class DSparkSpeculator(DFlashSpeculator):
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
 
         if self.engram is not None:
-            queries = self.engram.query_norm(self.engram.query(sample_hidden)).reshape(
-                num_reqs, n_spec, -1
-            )
-            modulation = self.engram.modulation(sample_hidden)
-            if modulation is not None:
-                modulation = modulation.reshape(num_reqs, n_spec, -1)
+            if not self.engram.is_candidate:
+                queries = self.engram.query_norm(
+                    self.engram.query(sample_hidden)
+                ).reshape(num_reqs, n_spec, -1)
+                modulation = self.engram.modulation(sample_hidden)
+                if modulation is not None:
+                    modulation = modulation.reshape(num_reqs, n_spec, -1)
             older, previous = engram_history(
                 self.all_token_ids, idx_map[:, 0], sample_pos[:, 0] - 1
             )
@@ -272,7 +304,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 )
             if self.use_confidence_head:
                 confidence_markov_embeds.append(markov_embed)
-            if self.engram is not None:
+            if self.engram is not None and not self.engram.is_candidate:
                 if self.pos0_no_markov and i == 0:
                     # Ablation: position 0 keeps the backbone logits; the
                     # engram history still advances for later positions.
@@ -291,6 +323,17 @@ class DSparkSpeculator(DFlashSpeculator):
             else:
                 bias = self.model.markov_bias(markov_embed)
                 logits_i = base_logits[:, i] + bias
+            if self.engram is not None and self.engram.is_candidate:
+                if not (self.pos0_no_markov and i == 0):
+                    logits_i = self.engram.correct_logits(
+                        logits_i,
+                        sample_hidden.reshape(num_reqs, n_spec, -1)[:, i],
+                        older,
+                        previous,
+                        prev,
+                        self.candidate_embedding,
+                    )
+                older, previous = previous, prev.long()
             draft_sampled_i = self._sample_logits(
                 logits_i, idx_map[:, i], sample_pos[:, i], i
             )

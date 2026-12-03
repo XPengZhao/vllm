@@ -6,6 +6,7 @@ from itertools import accumulate
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 # Key pattern per hash head, mirroring SpecForge's markov_engram._PATTERN_OFFSETS:
 # offsets count back from the candidate token (0 = candidate, 1/2 = history);
@@ -26,6 +27,18 @@ class DSparkEngramMemory(nn.Module):
         super().__init__()
         if options["hash_version"] != "xor_v1":
             raise ValueError("Unsupported Markov Engram hash version")
+        self.readout = options.get("readout", "gated")
+        if self.readout not in ("gated", "candidate"):
+            raise ValueError("Engram readout must be gated or candidate")
+        self.is_candidate = self.readout == "candidate"
+        candidate = options.get("candidate_scorer", {})
+        if not isinstance(candidate, dict):
+            raise ValueError("Engram candidate_scorer must be an object")
+        if not self.is_candidate and candidate:
+            raise ValueError("candidate_scorer requires readout=candidate")
+        self.use_memory = candidate.get("use_memory", True)
+        if type(self.use_memory) is not bool:
+            raise ValueError("candidate_scorer.use_memory must be a boolean")
         self.vector_gate = options.get("vector_gate", False)
         if type(self.vector_gate) is not bool:
             raise ValueError("Engram vector_gate must be a boolean")
@@ -57,13 +70,47 @@ class DSparkEngramMemory(nn.Module):
         ):
             raise ValueError("Invalid Markov Engram table or hash configuration")
         width = len(self.counts) * dim
-        self.table = nn.Embedding(sum(self.counts), dim)
+        self.table = nn.Embedding(sum(self.counts), dim) if self.use_memory else None
         self.register_buffer("moduli", torch.tensor(self.counts), persistent=False)
         self.register_buffer(
             "offsets",
             torch.tensor([0, *accumulate(self.counts[:-1])]),
             persistent=False,
         )
+        if self.is_candidate:
+            if self.vector_gate:
+                raise ValueError("candidate readout replaces vector_gate")
+            self.candidate_count = candidate.get("candidate_count", 32)
+            projection_dim = candidate.get("projection_dim", 128)
+            hidden_dim = candidate.get("hidden_dim", 128)
+            for name, value in (
+                ("candidate_count", self.candidate_count),
+                ("projection_dim", projection_dim),
+                ("hidden_dim", hidden_dim),
+                ("chunk_size", candidate.get("chunk_size", 64)),
+            ):
+                if type(value) is not int or value <= 0:
+                    raise ValueError(
+                        f"candidate_scorer.{name} must be a positive integer"
+                    )
+            vocab_size = getattr(config, "draft_vocab_size", None) or config.vocab_size
+            if self.candidate_count > vocab_size:
+                raise ValueError("candidate_count cannot exceed vocabulary size")
+            self.hidden_proj = nn.Linear(config.hidden_size, projection_dim, bias=False)
+            self.previous_proj = nn.Linear(
+                config.hidden_size, projection_dim, bias=False
+            )
+            self.candidate_proj = nn.Linear(
+                config.hidden_size, projection_dim, bias=False
+            )
+            self.memory_proj = (
+                nn.Linear(width, projection_dim, bias=False)
+                if self.use_memory
+                else None
+            )
+            self.scorer_in = nn.Linear(4 * projection_dim, hidden_dim)
+            self.scorer_out = nn.Linear(hidden_dim, 1)
+            return
         self.query = nn.Linear(config.hidden_size, width, bias=False)
         self.key = nn.Linear(width, width, bias=False)
         self.value = nn.Linear(width, config.markov_rank, bias=False)
@@ -87,21 +134,24 @@ class DSparkEngramMemory(nn.Module):
         )
 
     def pack_weights(self, weights, prefix):
-        rows = []
-        for idx, count in enumerate(self.counts):
-            name = f"{prefix}tables.{idx}.weight"
-            row = weights.pop(name, None)
-            if row is None or row.shape != (count, self.table.embedding_dim):
-                raise ValueError(f"Missing or incompatible Engram table: {name}")
-            rows.append(row)
-        weights[prefix + "table.weight"] = torch.cat(rows)
+        if self.use_memory:
+            assert self.table is not None
+            rows = []
+            for idx, count in enumerate(self.counts):
+                name = f"{prefix}tables.{idx}.weight"
+                row = weights.pop(name, None)
+                if row is None or row.shape != (count, self.table.embedding_dim):
+                    raise ValueError(f"Missing or incompatible Engram table: {name}")
+                rows.append(row)
+            weights[prefix + "table.weight"] = torch.cat(rows)
         for name, parameter in self.named_parameters():
             if prefix + name not in weights:
                 raise ValueError(f"Missing Engram weight: {prefix}{name}")
             if weights[prefix + name].shape != parameter.shape:
                 raise ValueError(f"Incompatible Engram weight: {prefix}{name}")
 
-    def correction(self, query, older, previous, current, modulation=None):
+    def lookup(self, older, previous, current):
+        assert self.table is not None
         histories = (current.long(), previous, older)  # t, t-1, t-2
         products = tuple(
             histories[offset] * self.multipliers[offset] for offset in range(3)
@@ -120,7 +170,42 @@ class DSparkEngramMemory(nn.Module):
         ids = torch.stack(hashes, dim=-1).remainder(self.moduli) + self.offsets
         memory = self.table(ids)
         memory = memory * torch.stack(valids, dim=-1).unsqueeze(-1)
-        memory = memory.flatten(1)
+        return memory.flatten(1)
+
+    def correct_logits(self, logits, hidden, older, previous, current, embedding):
+        """Score baseline Top-K tokens; keep full-vocabulary normalization."""
+        candidates = logits.topk(self.candidate_count, dim=-1).indices
+        # Use the target's actual embedding module (including TP collectives).
+        # Draft input embedding may contain a separate learned mask row.
+        tokens = torch.cat((current.long()[:, None], candidates), dim=-1)
+        embedded = (
+            embedding(tokens.flatten())
+            .reshape(tokens.shape[0], tokens.shape[1], -1)
+            .to(hidden.dtype)
+        )
+        h = self.hidden_proj(hidden)
+        t = self.previous_proj(embedded[:, 0])
+        v = self.candidate_proj(embedded[:, 1:])
+        if self.use_memory:
+            assert self.memory_proj is not None
+            m = self.memory_proj(self.lookup(older, previous, current))
+        else:
+            m = torch.zeros_like(h)
+        count = self.candidate_count
+        features = torch.cat(
+            [
+                h[:, None].expand(-1, count, -1),
+                t[:, None].expand(-1, count, -1),
+                v,
+                m[:, None].expand(-1, count, -1),
+            ],
+            dim=-1,
+        )
+        scores = self.scorer_out(F.silu(self.scorer_in(features))).squeeze(-1)
+        return logits.scatter_add(-1, candidates, scores.to(logits.dtype))
+
+    def correction(self, query, older, previous, current, modulation=None):
+        memory = self.lookup(older, previous, current)
         key = self.key_norm(self.key(memory))
         gate = (
             (query.float() * key.float()).sum(-1, keepdim=True) * self.scale
