@@ -64,7 +64,8 @@ def test_engram_reordered_history_and_hash_tables():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
-def test_engram_graph_reloads_history():
+@pytest.mark.parametrize("signed_sqrt_gate", [False, True])
+def test_engram_graph_reloads_history(signed_sqrt_gate):
     device = "cuda"
     history = torch.arange(24, device=device).reshape(3, 8)
     rows = torch.tensor([2, 0], device=device)
@@ -76,6 +77,7 @@ def test_engram_graph_reloads_history():
             bucket_counts=[31, 37, 41, 43],
             hash_multipliers=[73856093, 19349663, 83492791],
             head_dim=2,
+            signed_sqrt_gate=signed_sqrt_gate,
         ),
     ).to(device)
     query = torch.randn(2, 8, device=device)
@@ -96,9 +98,10 @@ def test_engram_graph_reloads_history():
 @pytest.mark.parametrize("topk", [None, 8])
 @pytest.mark.parametrize("sample_from_anchor", [True, False])
 @pytest.mark.parametrize("vector_gate", [False, True])
+@pytest.mark.parametrize("signed_sqrt_gate", [False, True])
 @torch.inference_mode()
 def test_seven_step_graph_matches_eager_after_request_reuse(
-    topk, sample_from_anchor, vector_gate
+    topk, sample_from_anchor, vector_gate, signed_sqrt_gate
 ):
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
@@ -115,6 +118,7 @@ def test_seven_step_graph_matches_eager_after_request_reuse(
             hash_multipliers=[73856093, 19349663, 83492791],
             head_dim=4,
             vector_gate=vector_gate,
+            signed_sqrt_gate=signed_sqrt_gate,
         ),
     ).to(device=dev, dtype=dtype)
     lm, w2 = [
@@ -208,7 +212,10 @@ def test_seven_step_graph_matches_eager_after_request_reuse(
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_vector_gate_matches_training_formula_and_loads_weights(dtype):
+@pytest.mark.parametrize("signed_sqrt_gate", [False, True])
+def test_vector_gate_matches_training_formula_and_loads_weights(
+    dtype, signed_sqrt_gate
+):
     """The context gate modulates value before scalar gating, in training dtype."""
     options: dict[str, Any] = dict(
         hash_version="xor_v1",
@@ -216,6 +223,7 @@ def test_vector_gate_matches_training_formula_and_loads_weights(dtype):
         hash_multipliers=[11, 13, 17],
         head_dim=2,
         vector_gate=True,
+        signed_sqrt_gate=signed_sqrt_gate,
     )
     config = SimpleNamespace(hidden_size=9, markov_rank=4, rms_norm_eps=1e-6)
     memory = DSparkEngramMemory(config, options).to(dtype)
@@ -238,7 +246,10 @@ def test_vector_gate_matches_training_formula_and_loads_weights(dtype):
     m = torch.cat(chunks, dim=-1)
     q = memory.query_norm(memory.query(h))
     k = memory.key_norm(memory.key(m))
-    scalar = ((q.float() * k.float()).sum(-1, keepdim=True) * memory.scale).sigmoid()
+    score = (q.float() * k.float()).sum(-1, keepdim=True) * memory.scale
+    if signed_sqrt_gate:
+        score = score.abs().clamp_min(1e-6).sqrt() * score.sign()
+    scalar = score.sigmoid()
     r = 2 * memory.vector_gate_proj(memory.vector_gate_norm(h)).float().sigmoid()
     v = memory.value(m)
     expected = scalar.to(dtype) * (r.to(dtype) * v)
@@ -260,3 +271,26 @@ def test_vector_gate_matches_training_formula_and_loads_weights(dtype):
     restored = DSparkEngramMemory(config, options).to(dtype)
     restored.load_state_dict(weights)
     torch.testing.assert_close(restored.modulation(h), r, atol=0, rtol=0)
+
+
+def test_signed_sqrt_gate_default_and_invalid_config():
+    config = SimpleNamespace(hidden_size=8, markov_rank=4, rms_norm_eps=1e-6)
+    options = dict(
+        hash_version="xor_v1",
+        bucket_counts=[31, 37, 41, 43],
+        hash_multipliers=[11, 13, 17],
+        head_dim=2,
+    )
+    original = DSparkEngramMemory(config, options)
+    disabled = DSparkEngramMemory(config, dict(options, signed_sqrt_gate=False))
+    disabled.load_state_dict(original.state_dict())
+    query = torch.randn(3, 8)
+    older, previous, current = [torch.tensor([1, 2, 3])] * 3
+    torch.testing.assert_close(
+        original.correction(query, older, previous, current),
+        disabled.correction(query, older, previous, current),
+        atol=0,
+        rtol=0,
+    )
+    with pytest.raises(ValueError, match="signed_sqrt_gate must be a boolean"):
+        DSparkEngramMemory(config, dict(options, signed_sqrt_gate="true"))

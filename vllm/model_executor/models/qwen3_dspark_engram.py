@@ -29,6 +29,9 @@ class DSparkEngramMemory(nn.Module):
         self.vector_gate = options.get("vector_gate", False)
         if type(self.vector_gate) is not bool:
             raise ValueError("Engram vector_gate must be a boolean")
+        self.signed_sqrt_gate = options.get("signed_sqrt_gate", False)
+        if type(self.signed_sqrt_gate) is not bool:
+            raise ValueError("Engram signed_sqrt_gate must be a boolean")
         heads = options.get("heads_per_order", 2)
         patterns = options.get("head_patterns")
         if patterns is None:
@@ -122,9 +125,10 @@ class DSparkEngramMemory(nn.Module):
         memory = memory * torch.stack(valids, dim=-1).unsqueeze(-1)
         memory = memory.flatten(1)
         key = self.key_norm(self.key(memory))
-        gate = (
-            (query.float() * key.float()).sum(-1, keepdim=True) * self.scale
-        ).sigmoid()
+        score = (query.float() * key.float()).sum(-1, keepdim=True) * self.scale
+        if self.signed_sqrt_gate:
+            score = score.abs().clamp_min(1e-6).sqrt() * score.sign()
+        gate = score.sigmoid()
         value = self.value(memory)
         if self.vector_gate:
             if modulation is None:
